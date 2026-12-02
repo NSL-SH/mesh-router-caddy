@@ -102,6 +102,40 @@ docker build -t mesh-router-caddy:local .
 
 Caddy, caddy-docker-proxy and acmedns are pinned in the `Dockerfile` (xcaddy build).
 
+### Patched caddy-docker-proxy
+
+caddy-docker-proxy is built from its v2.13.1 tag (commit checked) with
+`patches/caddy-docker-proxy/*.patch` applied. The build runs the patch's regression test
+first, so no image is built if the fix does not hold.
+
+- **0001: serialize `update()`, so a generation made during a push is still delivered.**
+  The loader's timer is an `AfterFunc`. An event that resets it while `update()` is still
+  pushing starts a second `update()` next to the first. Without the patch, the second
+  run finds the server marked as updating and skips its push. The first run then records
+  its own older version as delivered. The newer config, with the routes of the container
+  that just started, waits for the next docker event or for the polling interval. The
+  template sets that interval to 5 minutes.
+  Seen on yunderalabs on 2026-12-02. `docker compose up -d` recreated Lamplighter, and the
+  new gate was running from 15:05:35. A generation that had listed the containers before
+  that was pushed at 15:05:53, and the push took about 3 seconds. No later push came,
+  although the gate was on `pcs` and labelled, and no "not in same network" warning was
+  logged. That is what a generation dropped by this skip looks like. For about 4 minutes the gate's hosts fell through to the
+  catch-all (Maison), until a `docker restart lamplighter` set off the push it had been
+  owed. Test: `loader_race_test.go`
+  (`TestUpdate_GenerationDuringPushIsDelivered`) fails with one push and the server on
+  version 1 of 2 without the patch.
+  The catch-all watcher was not the cause. Its `PATCH srv0` carries an `If-Match` from
+  its own read, and Caddy checks that under the same lock as caddy-docker-proxy's
+  `caddy.Load`. So it can never write a stale srv0 over a newer generation.
+
+To apply the patch by hand and run its test, outside Docker:
+
+```bash
+git clone --depth 1 --branch v2.13.1 https://github.com/lucaslorentz/caddy-docker-proxy /tmp/cdp
+cd /tmp/cdp && git apply <this repo>/patches/caddy-docker-proxy/*.patch
+go test -count=1 -run TestUpdate_ .
+```
+
 `test/dns01/run.sh` is the DNS-01 end-to-end check: this image's Caddy obtains a wildcard
 and a root cert from Pebble through the backend's acme-dns API and the PowerDNS primary,
 with nothing public (needs the backend's `config/serviceAccount.json` for a throwaway user).

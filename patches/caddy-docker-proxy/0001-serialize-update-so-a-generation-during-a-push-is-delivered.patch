@@ -1,0 +1,179 @@
+diff --git a/loader.go b/loader.go
+index 8bd77d4..b6e0f23 100644
+--- a/loader.go
++++ b/loader.go
+@@ -39,6 +39,14 @@ type DockerLoader struct {
+ 	serversVersions *utils.StringInt64CMap
+ 	serversUpdating *utils.StringBoolCMap
+ 	caddyLogging    *caddy.Logging
++	// updateMu serializes update(). The timer is an AfterFunc: an event that resets
++	// it while update() is still running starts a second update() alongside the
++	// first. Unserialized, that second run found the server flagged as updating,
++	// skipped its push, and the first run then recorded its own older version as
++	// delivered, so the newer config waited for the next event or polling tick.
++	// Serialized, the second run starts after the first push and delivers its
++	// own generation.
++	updateMu sync.Mutex
+ }
+ 
+ // CreateDockerLoader creates a docker loader
+@@ -232,6 +240,9 @@ func (dockerLoader *DockerLoader) listenEvents() {
+ }
+ 
+ func (dockerLoader *DockerLoader) update() bool {
++	dockerLoader.updateMu.Lock()
++	defer dockerLoader.updateMu.Unlock()
++
+ 	dockerLoader.timer.Reset(dockerLoader.options.PollingInterval)
+ 	for i := 0; i < len(dockerLoader.skipEvents); i++ {
+ 		dockerLoader.skipEvents[i] = false
+@@ -297,6 +308,9 @@ func (dockerLoader *DockerLoader) update() bool {
+ // Caddy. It is pushed via caddy.Load instead of the admin API.
+ const localServer = "localhost"
+ 
++// loadLocal pushes to the in-process Caddy; a variable so tests can stand in for it.
++var loadLocal = pushLocal
++
+ func (dockerLoader *DockerLoader) updateServer(wg *sync.WaitGroup, server string) {
+ 	defer wg.Done()
+ 
+@@ -327,7 +341,7 @@ func (dockerLoader *DockerLoader) updateServer(wg *sync.WaitGroup, server string
+ 
+ 	// The local target loads in-process; remote targets POST to the admin API.
+ 	if server == localServer {
+-		err = pushLocal(postBody)
++		err = loadLocal(postBody)
+ 	} else {
+ 		err = pushRemoteAdmin(server, postBody)
+ 	}
+diff --git a/loader_race_test.go b/loader_race_test.go
+new file mode 100644
+index 0000000..ae3d22d
+--- /dev/null
++++ b/loader_race_test.go
+@@ -0,0 +1,125 @@
++package caddydockerproxy
++
++import (
++	"net/netip"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/lucaslorentz/caddy-docker-proxy/v2/config"
++	"github.com/lucaslorentz/caddy-docker-proxy/v2/docker"
++	"github.com/lucaslorentz/caddy-docker-proxy/v2/generator"
++	"github.com/lucaslorentz/caddy-docker-proxy/v2/utils"
++	"github.com/moby/moby/api/types/container"
++	"github.com/moby/moby/api/types/network"
++	"github.com/moby/moby/api/types/swarm"
++	"github.com/moby/moby/api/types/system"
++	"github.com/stretchr/testify/assert"
++	"github.com/stretchr/testify/require"
++)
++
++// A generation that lands while an earlier push to the same server is still loading
++// must reach that server. The timer is an AfterFunc, so an event that resets it while
++// update() is still pushing starts a second update() alongside the first. Before the
++// fix, that second update() found the server flagged as updating and returned without
++// pushing, and the first push then recorded its own (older) version as delivered: the
++// newer config waited for the next event or polling tick. With a 5m polling interval
++// a recreated container's routes stayed out of Caddy for up to 5 minutes.
++func TestUpdate_GenerationDuringPushIsDelivered(t *testing.T) {
++	oldAutosave := CaddyfileAutosavePath
++	CaddyfileAutosavePath = filepath.Join(t.TempDir(), "Caddyfile.autosave")
++	defer func() { CaddyfileAutosavePath = oldAutosave }()
++
++	client := &docker.ClientMock{
++		ContainersData: []container.Summary{},
++		NetworksData: []network.Summary{
++			{Network: network.Network{ID: "pcs-id", Name: "pcs"}},
++		},
++		InfoData: system.Info{Swarm: swarm.Info{LocalNodeState: swarm.LocalNodeStateInactive}},
++	}
++	options := &config.Options{
++		LabelPrefix:     generator.DefaultLabelPrefix,
++		Mode:            config.Standalone,
++		IngressNetworks: []string{"pcs"},
++		PollingInterval: time.Hour,
++	}
++	loader := &DockerLoader{
++		options:         options,
++		dockerClients:   []docker.Client{client},
++		skipEvents:      make([]bool, 1),
++		serversVersions: utils.NewStringInt64CMap(),
++		serversUpdating: utils.NewStringBoolCMap(),
++		timer:           time.NewTimer(time.Hour),
++	}
++	loader.generator = generator.CreateGenerator(loader.dockerClients, &docker.UtilsMock{}, options)
++
++	// The first push blocks until released, like a caddy.Load that takes seconds.
++	var mu sync.Mutex
++	var pushed []string
++	release := make(chan struct{})
++	firstPushStarted := make(chan struct{})
++	oldLoad := loadLocal
++	loadLocal = func(body []byte) error {
++		mu.Lock()
++		pushed = append(pushed, string(body))
++		n := len(pushed)
++		mu.Unlock()
++		if n == 1 {
++			close(firstPushStarted)
++			<-release
++		}
++		return nil
++	}
++	defer func() { loadLocal = oldLoad }()
++
++	// update #1: generates without the app, starts pushing, and blocks in the load.
++	done1 := make(chan struct{})
++	go func() { loader.update(); close(done1) }()
++	select {
++	case <-firstPushStarted:
++	case <-time.After(10 * time.Second):
++		t.Fatal("first push never started")
++	}
++
++	// The app's container is now up on the ingress network (compose recreate).
++	client.ContainersData = []container.Summary{{
++		Names: []string{"/app"},
++		NetworkSettings: &container.NetworkSettingsSummary{
++			Networks: map[string]*network.EndpointSettings{
++				"pcs": {NetworkID: "pcs-id", IPAddress: netip.MustParseAddr("172.18.0.48")},
++			},
++		},
++		Labels: map[string]string{
++			"caddy":               "app.example.test",
++			"caddy.reverse_proxy": "{{upstreams 80}}",
++		},
++	}}
++
++	// update #2: the throttled event fires while #1 is still pushing.
++	done2 := make(chan struct{})
++	go func() { loader.update(); close(done2) }()
++	// Let #2 run as far as it can (before the fix: to its skipped push and return).
++	select {
++	case <-done2:
++	case <-time.After(500 * time.Millisecond):
++	}
++	close(release)
++	for _, done := range []chan struct{}{done1, done2} {
++		select {
++		case <-done:
++		case <-time.After(10 * time.Second):
++			t.Fatal("update did not finish")
++		}
++	}
++
++	mu.Lock()
++	defer mu.Unlock()
++	require.NotEmpty(t, pushed)
++	last := pushed[len(pushed)-1]
++	assert.True(t, strings.Contains(last, "app.example.test"),
++		"the last config pushed must carry the route generated during the first push; pushes: %d", len(pushed))
++	assert.Equal(t, loader.lastVersion, loader.serversVersions.Get(localServer),
++		"the server must be recorded at the latest generated version")
++}
